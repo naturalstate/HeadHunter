@@ -1,0 +1,148 @@
+"""
+Argument parsing and the main() entry point.
+
+Check selectors (-A / -header / -cookie) combine; with none chosen,
+only the header check runs — the tool's original behaviour.
+"""
+import argparse
+import sys
+
+import httpx
+from rich.console import Console
+
+from . import __version__
+from .checks.cookies import build_cookie_report
+from .checks.headers import build_header_report
+from .http import USER_AGENTS, fetch
+from .render import render_banner_wrap, render_cookie_report, render_report, render_target
+from .theme import ACCENT
+
+
+def _build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog = "headhunter",
+        description = (
+            "Analyse a URL's HTTP response: grade its security headers "
+            "A–F and audit its cookies."
+        ),
+        epilog = (
+            "examples:\n"
+            "  %(prog)s -A https://example.com\n"
+            "  %(prog)s -header https://example.com\n"
+            "  %(prog)s -cookie https://example.com\n"
+            "  %(prog)s update-db"
+        ),
+        formatter_class = argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "url",
+        help = "Full URL to scan, or 'update-db' to fetch the cookie database.",
+    )
+
+    checks = parser.add_argument_group("checks")
+    checks.add_argument("-A", "--all", action = "store_true", help = "Run every check.")
+    checks.add_argument(
+        "-header", "--headers", dest = "headers", action = "store_true",
+        help = "Grade the security headers (default when no check is chosen).",
+    )
+    checks.add_argument(
+        "-cookie", "--cookies", dest = "cookies", action = "store_true",
+        help = "Identify and audit every cookie the site sets.",
+    )
+
+    request = parser.add_argument_group("request")
+    request.add_argument(
+        "--timeout", type = float, default = 10.0,
+        help = "Seconds to wait before giving up (default: 10).",
+    )
+    request.add_argument(
+        "--user-agent", default = "default", metavar = "NAME_OR_STRING",
+        help = f"UA preset ({', '.join(USER_AGENTS)}) or a literal string.",
+    )
+    request.add_argument(
+        "-H", "--header-option", dest = "request_headers", action = "append",
+        default = [], metavar = "'Name: value'",
+        help = "Add a custom request header (repeatable).",
+    )
+    return parser
+
+
+def _resolve_user_agent(value: str) -> str:
+    return USER_AGENTS.get(value, value)
+
+
+def _parse_request_headers(raw: list[str]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in raw:
+        name, sep, val = item.partition(":")
+        if sep:
+            headers[name.strip()] = val.strip()
+    return headers
+
+
+def main() -> int:
+    parser = _build_argument_parser()
+    args = parser.parse_args()
+
+    console = Console()
+    render_banner_wrap(console, __version__)
+
+    # Sub-command: update the Open Cookie Database, then exit
+    if args.url == "update-db":
+        from .checks import cookiedb
+        try:
+            rows, size = cookiedb.download()
+        except httpx.HTTPError as exc:
+            console.print(f"[bold #ff1744]✖ Download failed:[/] [grey62]{exc}[/]")
+            return 2
+        console.print(
+            f"[#00e676]✔ Cookie database updated[/] [grey62]— {rows} entries, "
+            f"{size // 1024} KiB[/]\n[grey50]{cookiedb.DB_PATH}[/]"
+        )
+        return 0
+
+    run_headers = args.all or args.headers or not args.cookies
+    run_cookies = args.all or args.cookies
+    checks = [
+        name for name, on in (
+            ("security headers", run_headers), ("cookies", run_cookies),
+        ) if on
+    ]
+
+    try:
+        with console.status(
+            f"[{ACCENT}]Hunting headers on[/] [cyan]{args.url}[/]", spinner = "dots",
+        ):
+            response = fetch(
+                args.url,
+                timeout = args.timeout,
+                user_agent = _resolve_user_agent(args.user_agent),
+                extra_headers = _parse_request_headers(args.request_headers),
+            )
+    except httpx.RequestError as exc:
+        console.print(
+            f"[bold #ff1744]✖ Request failed:[/] "
+            f"[grey62]{type(exc).__name__}: {exc}[/]"
+        )
+        return 2
+
+    render_target(args.url, response, checks, console)
+    exit_code = 0
+
+    if run_headers:
+        report = build_header_report(args.url, response)
+        render_report(report, console)
+        if report.grade in ("C", "D"):
+            exit_code = max(exit_code, 1)
+        elif report.grade == "F":
+            exit_code = 2
+
+    if run_cookies:
+        cookie_report = build_cookie_report(response)
+        render_cookie_report(cookie_report, console)
+        if cookie_report.count("high"):
+            exit_code = 2
+        elif cookie_report.count("medium"):
+            exit_code = max(exit_code, 1)
+
+    return exit_code
