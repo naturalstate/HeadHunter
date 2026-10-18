@@ -414,3 +414,31 @@ def render_redirects(report, console: Console) -> None:
     ))
     if report.issues:
         render_issues("Redirect Issues", report.issues, console)
+
+
+def render_decodings(decodings: "list", console: Console) -> None:
+    """Show auto-decoded header/cookie values in a panel."""
+    width = min(console.width, REPORT_WIDTH)
+    if not decodings:
+        console.print(Panel(
+            "[grey62]Nothing in the headers or cookies decoded to readable "
+            "text.[/]",
+            title = "[bold]Decoded Values[/]", title_align = "left",
+            border_style = "grey42", box = box.ROUNDED, width = width,
+        ))
+        return
+    body = Text()
+    for i, d in enumerate(decodings):
+        if i:
+            body.append("\n\n")
+        body.append(d.source, style = "bold white")
+        body.append(f"  [{d.kind}]\n", style = "#89ddff")
+        body.append("  ")
+        body.append(escape(d.original if len(d.original) <= 70 else d.original[:69] + "…"), style = "grey50")
+        for line in d.decoded.splitlines():
+            body.append("\n  → ", style = ACCENT)
+            body.append(escape(line), style = "#c3e88d")
+    console.print(Panel(
+        body, title = "[bold]Decoded Values[/]", title_align = "left",
+        border_style = "grey42", box = box.ROUNDED, padding = (1, 2), width = width,
+    ))

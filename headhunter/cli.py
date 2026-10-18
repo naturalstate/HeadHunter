@@ -14,12 +14,13 @@ from . import __version__
 from .checks.cookies import build_cookie_report
 from .checks.cors import analyse_cors
 from .checks.redirects import analyse_redirects
+from .decode import decode_response
 from .checks.headers import build_header_report
 from .checks.headers_deep import deep_header_issues
 from .http import USER_AGENTS, fetch
 from .render import (
     render_banner_wrap, render_cookie_report, render_issues, render_redirects,
-    render_report, render_target,
+    render_decodings, render_report, render_target,
 )
 from .theme import ACCENT
 
@@ -62,6 +63,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     checks.add_argument(
         "-redirect", "--redirects", dest = "redirects", action = "store_true",
         help = "Analyse the redirect chain (downgrades, cookies on HTTP hops).",
+    )
+    checks.add_argument(
+        "-decode", "--decode", dest = "decode", action = "store_true",
+        help = "Auto-decode base64/JWT/hex/url-encoded header and cookie values.",
     )
 
     request = parser.add_argument_group("request")
@@ -119,12 +124,14 @@ def main() -> int:
     run_cookies = args.all or args.cookies
     run_cors = args.all or args.cors
     run_redirects = args.all or args.redirects
+    run_decode = args.all or args.decode
     checks = [
         name for name, on in (
             ("security headers", run_headers),
             ("cookies", run_cookies),
             ("CORS", run_cors),
             ("redirects", run_redirects),
+            ("decode", run_decode),
         ) if on
     ]
 
@@ -197,5 +204,8 @@ def main() -> int:
             exit_code = 2
         elif any(i.level == "medium" for i in redirect_report.issues):
             exit_code = max(exit_code, 1)
+
+    if run_decode:
+        render_decodings(decode_response(response), console)
 
     return exit_code
