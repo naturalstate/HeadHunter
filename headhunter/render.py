@@ -343,3 +343,43 @@ def render_banner_wrap(console: Console, version: str) -> None:
 render_target = _render_target
 render_report = _render_report
 render_cookie_report = _render_cookie_report
+
+
+def render_issues(
+    title: str,
+    issues: "list",
+    console: Console,
+    *,
+    empty_note: str = "Nothing flagged.",
+) -> None:
+    """
+    Render a list of generic types.Issue records in a titled panel —
+    shared by the deep header analysis, CORS, and redirect checks.
+    """
+    width = min(console.width, REPORT_WIDTH)
+    if not issues:
+        console.print(Panel(
+            f"[#00e676]✔ {escape(empty_note)}[/]",
+            title = f"[bold]{title}[/]", title_align = "left",
+            border_style = "grey42", box = box.ROUNDED, width = width,
+        ))
+        return
+
+    grid = Table.grid(padding = (0, 1))
+    grid.add_column(no_wrap = True, vertical = "top")
+    grid.add_column()
+    for issue in issues:
+        style = ISSUE_STYLES[issue.level]
+        text = Text(issue.title, style = "bold" if issue.level != "info" else "grey62")
+        text.append(f" — {issue.detail}", style = "grey62")
+        if issue.fix:
+            text.append("\n→ ", style = ACCENT)
+            text.append(issue.fix, style = "#c3e88d")
+        grid.add_row(
+            Text(f"{ISSUE_ICONS[issue.level]} {issue.level.upper():<6}", style = style),
+            text,
+        )
+    console.print(Panel(
+        grid, title = f"[bold]{title}[/]", title_align = "left",
+        border_style = "grey42", box = box.ROUNDED, padding = (1, 2), width = width,
+    ))

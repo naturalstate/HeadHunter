@@ -13,8 +13,11 @@ from rich.console import Console
 from . import __version__
 from .checks.cookies import build_cookie_report
 from .checks.headers import build_header_report
+from .checks.headers_deep import deep_header_issues
 from .http import USER_AGENTS, fetch
-from .render import render_banner_wrap, render_cookie_report, render_report, render_target
+from .render import (
+    render_banner_wrap, render_cookie_report, render_issues, render_report, render_target,
+)
 from .theme import ACCENT
 
 
@@ -136,6 +139,14 @@ def main() -> int:
             exit_code = max(exit_code, 1)
         elif report.grade == "F":
             exit_code = 2
+
+        deep = deep_header_issues(response)
+        render_issues(
+            "Header Analysis", deep, console,
+            empty_note = "No information leaks, deprecated headers, or weak values.",
+        )
+        if any(i.level == "high" for i in deep):
+            exit_code = max(exit_code, 1)
 
     if run_cookies:
         cookie_report = build_cookie_report(response)
