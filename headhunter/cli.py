@@ -13,11 +13,13 @@ from rich.console import Console
 from . import __version__
 from .checks.cookies import build_cookie_report
 from .checks.cors import analyse_cors
+from .checks.redirects import analyse_redirects
 from .checks.headers import build_header_report
 from .checks.headers_deep import deep_header_issues
 from .http import USER_AGENTS, fetch
 from .render import (
-    render_banner_wrap, render_cookie_report, render_issues, render_report, render_target,
+    render_banner_wrap, render_cookie_report, render_issues, render_redirects,
+    render_report, render_target,
 )
 from .theme import ACCENT
 
@@ -56,6 +58,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     checks.add_argument(
         "-cors", "--cors", dest = "cors", action = "store_true",
         help = "Probe the CORS policy with crafted Origin headers (extra requests).",
+    )
+    checks.add_argument(
+        "-redirect", "--redirects", dest = "redirects", action = "store_true",
+        help = "Analyse the redirect chain (downgrades, cookies on HTTP hops).",
     )
 
     request = parser.add_argument_group("request")
@@ -109,14 +115,16 @@ def main() -> int:
         )
         return 0
 
-    run_headers = args.all or args.headers or not (args.cookies or args.cors)
+    run_headers = args.all or args.headers or not (args.cookies or args.cors or args.redirects)
     run_cookies = args.all or args.cookies
     run_cors = args.all or args.cors
+    run_redirects = args.all or args.redirects
     checks = [
         name for name, on in (
             ("security headers", run_headers),
             ("cookies", run_cookies),
             ("CORS", run_cors),
+            ("redirects", run_redirects),
         ) if on
     ]
 
@@ -180,6 +188,14 @@ def main() -> int:
         if any(i.level == "high" for i in cors_report.issues):
             exit_code = 2
         elif any(i.level == "medium" for i in cors_report.issues):
+            exit_code = max(exit_code, 1)
+
+    if run_redirects:
+        redirect_report = analyse_redirects(response)
+        render_redirects(redirect_report, console)
+        if any(i.level == "high" for i in redirect_report.issues):
+            exit_code = 2
+        elif any(i.level == "medium" for i in redirect_report.issues):
             exit_code = max(exit_code, 1)
 
     return exit_code

@@ -383,3 +383,34 @@ def render_issues(
         grid, title = f"[bold]{title}[/]", title_align = "left",
         border_style = "grey42", box = box.ROUNDED, padding = (1, 2), width = width,
     ))
+
+
+def render_redirects(report, console: Console) -> None:
+    """Show the redirect chain as a step list, then any issues."""
+    from urllib.parse import urlparse
+    width = min(console.width, REPORT_WIDTH)
+    if not report.hops:
+        console.print(Panel(
+            "[grey62]No redirects — the first response was final.[/]",
+            title = "[bold]Redirects[/]", title_align = "left",
+            border_style = "grey42", box = box.ROUNDED, width = width,
+        ))
+        return
+    chain = Text()
+    for i, hop in enumerate(report.hops):
+        if i:
+            chain.append("\n")
+        scheme = urlparse(hop.to_url).scheme
+        arrow_color = "#ff1744" if scheme == "http" else "grey62"
+        chain.append(f"{hop.status} ", style = "bold #ffcb6b")
+        chain.append(escape(hop.from_url), style = "grey62")
+        chain.append("  →  ", style = arrow_color)
+        chain.append(escape(hop.to_url), style = "white")
+        if hop.set_cookie:
+            chain.append("  🍪 set-cookie", style = "#c792ea")
+    console.print(Panel(
+        chain, title = f"[bold]Redirects ({report.count})[/]", title_align = "left",
+        border_style = "grey42", box = box.ROUNDED, padding = (1, 2), width = width,
+    ))
+    if report.issues:
+        render_issues("Redirect Issues", report.issues, console)
