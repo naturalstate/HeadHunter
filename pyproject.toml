@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "headhunter"
+dynamic = ["version"]
+description = "HTTP header & cookie recon toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "naturalstate" }]
+keywords = ["security", "http", "headers", "cookies", "cors", "recon", "pentest"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Topic :: Security",
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "httpx>=0.28",
+    "rich>=13",
+]
+
+[project.urls]
+Homepage = "https://github.com/CarterPerez-dev/Cybersecurity-Projects"
+
+# Installing the package puts a `headhunter` command on PATH that calls
+# headhunter.cli:main — the same entry point as the script shim.
+[project.scripts]
+headhunter = "headhunter.cli:main"
+
+[tool.hatch.version]
+path = "headhunter/__init__.py"
+
+# The package is the headhunter/ directory. The optional cookie database
+# is downloaded at runtime into headhunter/data/, so it is not bundled.
+[tool.hatch.build.targets.wheel]
+packages = ["headhunter"]
