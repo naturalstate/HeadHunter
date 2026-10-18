@@ -6,11 +6,13 @@ only the header check runs — the tool's original behaviour.
 """
 import argparse
 import sys
+from pathlib import Path
 
 import httpx
 from rich.console import Console
 
-from . import __version__
+from . import __version__, export
+from .policy import check_policy
 from .checks.cookies import build_cookie_report
 from .checks.cors import analyse_cors
 from .checks.redirects import analyse_redirects
@@ -83,11 +85,35 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         default = [], metavar = "'Name: value'",
         help = "Add a custom request header (repeatable).",
     )
+
+    output = parser.add_argument_group("output")
+    output.add_argument(
+        "-o", "--output", metavar = "PATH",
+        help = "Write the report to a file (.json/.html/.md; format inferred).",
+    )
+    output.add_argument(
+        "--format", choices = ("json", "html", "md"),
+        help = "Force the export format regardless of the output extension.",
+    )
+    output.add_argument(
+        "--summary", action = "store_true",
+        help = "Print the JSON report to stdout and skip the pretty output (for CI).",
+    )
+    output.add_argument(
+        "--policy", metavar = "FILE",
+        help = "Check the result against a policy file and fail if it is violated.",
+    )
     return parser
 
 
 def _resolve_user_agent(value: str) -> str:
     return USER_AGENTS.get(value, value)
+
+
+def _format_from_path(path: str) -> str:
+    ext = Path(path).suffix.lower().lstrip(".")
+    return {"json": "json", "html": "html", "htm": "html", "md": "md",
+            "markdown": "md"}.get(ext, "json")
 
 
 def _parse_request_headers(raw: list[str]) -> dict[str, str]:
@@ -104,7 +130,11 @@ def main() -> int:
     args = parser.parse_args()
 
     console = Console()
-    render_banner_wrap(console, __version__)
+    # Keep stdout clean (valid JSON) when the user asked for a machine
+    # artifact; the banner would otherwise pollute --summary output
+    banner_quiet = args.summary or (args.output is not None)
+    if not banner_quiet:
+        render_banner_wrap(console, __version__)
 
     # Sub-command: update the Open Cookie Database, then exit
     if args.url == "update-db":
@@ -152,46 +182,57 @@ def main() -> int:
         )
         return 2
 
-    render_target(args.url, response, checks, console)
+    # Quiet when the user only wants a machine-readable artifact
+    quiet = args.summary or (args.output is not None)
+    show = not quiet
     exit_code = 0
 
-    if run_headers:
-        report = build_header_report(args.url, response)
-        render_report(report, console)
-        if report.grade in ("C", "D"):
-            exit_code = max(exit_code, 1)
-        elif report.grade == "F":
-            exit_code = 2
+    if show:
+        render_target(args.url, response, checks, console)
 
+    header_report = deep = cookie_report = cors_report = redirect_report = None
+    decodings = None
+
+    if run_headers:
+        header_report = build_header_report(args.url, response)
         deep = deep_header_issues(response)
-        render_issues(
-            "Header Analysis", deep, console,
-            empty_note = "No information leaks, deprecated headers, or weak values.",
-        )
+        if show:
+            render_report(header_report, console)
+            render_issues(
+                "Header Analysis", deep, console,
+                empty_note = "No information leaks, deprecated headers, or weak values.",
+            )
+        if header_report.grade in ("C", "D"):
+            exit_code = max(exit_code, 1)
+        elif header_report.grade == "F":
+            exit_code = 2
         if any(i.level == "high" for i in deep):
             exit_code = max(exit_code, 1)
 
     if run_cookies:
         cookie_report = build_cookie_report(response)
-        render_cookie_report(cookie_report, console)
+        if show:
+            render_cookie_report(cookie_report, console)
         if cookie_report.count("high"):
             exit_code = 2
         elif cookie_report.count("medium"):
             exit_code = max(exit_code, 1)
 
     if run_cors:
-        with console.status(f"[{ACCENT}]Probing CORS policy[/]", spinner = "dots"):
-            cors_report = analyse_cors(
-                str(response.url),
-                timeout = args.timeout,
-                user_agent = _resolve_user_agent(args.user_agent),
-            )
-        note = (
-            "No CORS headers returned — cross-origin reads are denied by default."
-            if cors_report.no_cors
-            else "CORS policy looks safe for the origins tested."
+        if show:
+            console.print(f"[{ACCENT}]Probing CORS policy…[/]")
+        cors_report = analyse_cors(
+            str(response.url),
+            timeout = args.timeout,
+            user_agent = _resolve_user_agent(args.user_agent),
         )
-        render_issues("CORS", cors_report.issues, console, empty_note = note)
+        if show:
+            note = (
+                "No CORS headers returned — cross-origin reads are denied by default."
+                if cors_report.no_cors
+                else "CORS policy looks safe for the origins tested."
+            )
+            render_issues("CORS", cors_report.issues, console, empty_note = note)
         if any(i.level == "high" for i in cors_report.issues):
             exit_code = 2
         elif any(i.level == "medium" for i in cors_report.issues):
@@ -199,13 +240,52 @@ def main() -> int:
 
     if run_redirects:
         redirect_report = analyse_redirects(response)
-        render_redirects(redirect_report, console)
+        if show:
+            render_redirects(redirect_report, console)
         if any(i.level == "high" for i in redirect_report.issues):
             exit_code = 2
         elif any(i.level == "medium" for i in redirect_report.issues):
             exit_code = max(exit_code, 1)
 
     if run_decode:
-        render_decodings(decode_response(response), console)
+        decodings = decode_response(response)
+        if show:
+            render_decodings(decodings, console)
+
+    # Build the canonical document once; exports and policy derive from it
+    need_doc = args.output is not None or args.summary or args.policy is not None
+    document = None
+    if need_doc:
+        document = export.build_document(
+            args.url, response,
+            header_report = header_report, header_analysis = deep,
+            cookie_report = cookie_report, cors_report = cors_report,
+            redirect_report = redirect_report, decodings = decodings,
+        )
+
+    # In --summary mode stdout must stay valid JSON, so every human
+    # message (export confirmations, the policy panel) goes to stderr
+    msg_console = Console(stderr = True) if args.summary else console
+
+    if args.summary:
+        print(export.to_json(document))
+
+    if args.output is not None:
+        fmt = args.format or _format_from_path(args.output)
+        try:
+            Path(args.output).write_text(
+                export.render_document(document, fmt), encoding = "utf-8"
+            )
+        except (OSError, ValueError) as exc:
+            msg_console.print(f"[bold #ff1744]✖ Export failed:[/] [grey62]{exc}[/]")
+            return 2
+        msg_console.print(
+            f"[#00e676]✔ Wrote {fmt.upper()} report[/] [grey50]{args.output}[/]"
+        )
+
+    # A policy result is the whole point of the run, so it drives the
+    # exit code outright: 0 pass / 2 fail, regardless of advisory findings
+    if args.policy is not None:
+        return 0 if check_policy(args.policy, document, msg_console) else 2
 
     return exit_code
