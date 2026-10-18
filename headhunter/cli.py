@@ -12,6 +12,7 @@ from rich.console import Console
 
 from . import __version__
 from .checks.cookies import build_cookie_report
+from .checks.cors import analyse_cors
 from .checks.headers import build_header_report
 from .checks.headers_deep import deep_header_issues
 from .http import USER_AGENTS, fetch
@@ -51,6 +52,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     checks.add_argument(
         "-cookie", "--cookies", dest = "cookies", action = "store_true",
         help = "Identify and audit every cookie the site sets.",
+    )
+    checks.add_argument(
+        "-cors", "--cors", dest = "cors", action = "store_true",
+        help = "Probe the CORS policy with crafted Origin headers (extra requests).",
     )
 
     request = parser.add_argument_group("request")
@@ -104,11 +109,14 @@ def main() -> int:
         )
         return 0
 
-    run_headers = args.all or args.headers or not args.cookies
+    run_headers = args.all or args.headers or not (args.cookies or args.cors)
     run_cookies = args.all or args.cookies
+    run_cors = args.all or args.cors
     checks = [
         name for name, on in (
-            ("security headers", run_headers), ("cookies", run_cookies),
+            ("security headers", run_headers),
+            ("cookies", run_cookies),
+            ("CORS", run_cors),
         ) if on
     ]
 
@@ -154,6 +162,24 @@ def main() -> int:
         if cookie_report.count("high"):
             exit_code = 2
         elif cookie_report.count("medium"):
+            exit_code = max(exit_code, 1)
+
+    if run_cors:
+        with console.status(f"[{ACCENT}]Probing CORS policy[/]", spinner = "dots"):
+            cors_report = analyse_cors(
+                str(response.url),
+                timeout = args.timeout,
+                user_agent = _resolve_user_agent(args.user_agent),
+            )
+        note = (
+            "No CORS headers returned — cross-origin reads are denied by default."
+            if cors_report.no_cors
+            else "CORS policy looks safe for the origins tested."
+        )
+        render_issues("CORS", cors_report.issues, console, empty_note = note)
+        if any(i.level == "high" for i in cors_report.issues):
+            exit_code = 2
+        elif any(i.level == "medium" for i in cors_report.issues):
             exit_code = max(exit_code, 1)
 
     return exit_code
