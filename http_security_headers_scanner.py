@@ -56,6 +56,10 @@ What this file exposes
 # Standard library: parse command-line flags like `--timeout 5` into
 # a tidy object so we do not have to slice `sys.argv` by hand.
 import argparse
+# Standard library: decode base64 / JSON inside cookie values (JWTs).
+import base64
+import binascii
+import json
 # Standard library: regular expressions — we use `re.search` to match
 # header values against rule patterns (e.g. `max-age\s*=\s*[1-9]` for
 # HSTS, which must reject `max-age=0`).
@@ -66,6 +70,9 @@ import sys
 # Standard library: a decorator that turns a class into a small,
 # immutable data record without writing `__init__` boilerplate.
 from dataclasses import dataclass
+# Standard library: work out how long a cookie lives from Expires.
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 # Standard library: a type hint that pins a value to a small fixed
 # set of strings (here: severity levels like "good"/"warn"). Mypy
 # catches typos.
@@ -87,6 +94,8 @@ from rich.table import Table
 from rich import box
 # Third-party (rich): lets us stitch the grade and score bar side by side.
 from rich.text import Text
+# Third-party (rich): stacks several renderables inside one panel.
+from rich.console import Group
 # Third-party (rich): escapes `[` in header values so rich does not
 # mistake them for color markup.
 from rich.markup import escape
@@ -508,16 +517,37 @@ def scan(
         On DNS failure, connection refusal, timeout, etc. The CLI
         catches these to print a clean error message
     """
-    # follow_redirects=True means http://example.com → https://example.com
-    # is followed automatically. We grade the FINAL URL, not the first
-    # one, because that is the one users actually see
-    response = httpx.get(
+    response = fetch(url, timeout = timeout, user_agent = user_agent)
+    return build_header_report(url, response)
+
+
+def fetch(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    user_agent: str = DEFAULT_USER_AGENT,
+) -> httpx.Response:
+    """
+    Make the one request every check shares
+
+    follow_redirects=True means http://example.com → https://example.com
+    is followed automatically. We grade the FINAL URL, not the first
+    one, because that is the one users actually see. The hops along the
+    way are kept in `response.history` — the cookie check reads those
+    too, since redirects often set cookies
+    """
+    return httpx.get(
         url,
         timeout = timeout,
         follow_redirects = True,
         headers = {"User-Agent": user_agent},
     )
 
+
+def build_header_report(url: str, response: httpx.Response) -> ScanReport:
+    """
+    Grade the security headers of an already-fetched response
+    """
     # httpx Headers object behaves like a dict for our purposes.
     # dict(response.headers) gives us a regular dict[str, str]
     response_headers = dict(response.headers)
@@ -531,6 +561,563 @@ def scan(
         final_url = str(response.url),
         status_code = response.status_code,
         findings = findings,
+    )
+
+
+# =============================================================================
+# Cookies — parse every Set-Cookie, identify it, and audit its attributes
+# =============================================================================
+# A cookie's *attributes* decide how safely the browser handles it:
+#
+#   Secure      only sent over HTTPS
+#   HttpOnly    invisible to JavaScript (blunts XSS session theft)
+#   SameSite    whether it rides along on cross-site requests (CSRF)
+#   Domain      which hosts receive it (unset = only the exact host)
+#   Path        which URL paths receive it
+#   Expires /   how long it lives; unset = "session cookie" that dies
+#   Max-Age     when the browser closes
+#
+# Two name prefixes are enforced by browsers:
+#   __Secure-   must have Secure
+#   __Host-     must have Secure, Path=/ and NO Domain (locked to host)
+#
+# Limitation: we only see cookies the SERVER sets via Set-Cookie. Cookies
+# that JavaScript creates after the page loads (most analytics) are
+# invisible to a plain HTTP client.
+
+IssueLevel = Literal["high", "medium", "low", "info"]
+
+ISSUE_ORDER: dict[IssueLevel, int] = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+# Browsers clamp cookie lifetimes to 400 days (RFC 6265bis)
+MAX_COOKIE_DAYS: int = 400
+
+# Names that usually hold something worth stealing. Used only when the
+# cookie is not in the known-cookie table below
+SENSITIVE_NAME_PATTERN: str = (
+    r"sess|sid|token|auth|jwt|login|logged|remember|account|user|identity|api[-_]?key"
+)
+CSRF_NAME_PATTERN: str = r"csrf|xsrf"
+
+JWT_PATTERN: str = r"^eyJ[\w-]+\.eyJ[\w-]+\.[\w-]*$"
+BIGIP_PATTERN: str = r"^(\d+)\.(\d+)\.0000$"
+
+
+@dataclass(frozen = True, slots = True)
+class KnownCookie:
+    """
+    One entry in the built-in cookie fingerprint table
+
+    match
+        "exact"  — the cookie name equals `name` (case-insensitive)
+        "prefix" — the cookie name starts with `name`
+    category
+        Drives how strict the attribute checks are. "Session" and
+        "Security" cookies get the harshest treatment; "Analytics"
+        and "Marketing" cookies are usually JS-readable by design
+    """
+    name: str
+    vendor: str
+    category: str
+    purpose: str
+    match: Literal["exact", "prefix"] = "exact"
+
+
+# Small, hand-curated fingerprint table — enough to recognise the common
+# CDNs, load balancers, frameworks and trackers. Swap in or merge a
+# bigger database later (e.g. the Open Cookie Database) without
+# touching the check logic
+KNOWN_COOKIES: list[KnownCookie] = [
+    # --- CDN / WAF / bot management ---------------------------------------
+    KnownCookie("__cf_bm", "Cloudflare", "Security", "Bot Management score"),
+    KnownCookie("cf_clearance", "Cloudflare", "Security", "Passed a Cloudflare challenge"),
+    KnownCookie("_cfuvid", "Cloudflare", "Security", "Rate limiting visitor ID"),
+    KnownCookie("__cfruid", "Cloudflare", "Security", "Rate limiting visitor ID (legacy)"),
+    KnownCookie("__cflb", "Cloudflare", "Load balancing", "Load balancer session affinity"),
+    KnownCookie("__cfwaitingroom", "Cloudflare", "Functional", "Waiting Room queue position"),
+    KnownCookie("cfz_", "Cloudflare Zaraz", "Analytics", "Server-side tag manager state", "prefix"),
+    KnownCookie("cf_chl_", "Cloudflare", "Security", "Challenge state", "prefix"),
+    KnownCookie("_abck", "Akamai", "Security", "Bot Manager sensor data"),
+    KnownCookie("ak_bmsc", "Akamai", "Security", "Bot Manager"),
+    KnownCookie("bm_sv", "Akamai", "Security", "Bot Manager"),
+    KnownCookie("bm_sz", "Akamai", "Security", "Bot Manager"),
+    KnownCookie("bm_mi", "Akamai", "Security", "Bot Manager"),
+    KnownCookie("visid_incap_", "Imperva Incapsula", "Security", "Visitor ID", "prefix"),
+    KnownCookie("incap_ses_", "Imperva Incapsula", "Security", "Session", "prefix"),
+    KnownCookie("nlbi_", "Imperva Incapsula", "Load balancing", "Load balancer", "prefix"),
+    KnownCookie("reese84", "Imperva", "Security", "Advanced Bot Protection"),
+    KnownCookie("sucuri_cloudproxy_uuid_", "Sucuri", "Security", "WAF visitor ID", "prefix"),
+    KnownCookie("datadome", "DataDome", "Security", "Bot protection"),
+    KnownCookie("_px", "HUMAN (PerimeterX)", "Security", "Bot defender", "prefix"),
+    # --- Cloud load balancers / affinity -----------------------------------
+    KnownCookie("AWSALB", "AWS", "Load balancing", "Application Load Balancer stickiness"),
+    KnownCookie("AWSALBCORS", "AWS", "Load balancing", "ALB stickiness (cross-site)"),
+    KnownCookie("AWSALBTG", "AWS", "Load balancing", "ALB target group stickiness"),
+    KnownCookie("AWSALBTGCORS", "AWS", "Load balancing", "ALB target group stickiness (cross-site)"),
+    KnownCookie("AWSALBAPP-", "AWS", "Load balancing", "ALB application cookie stickiness", "prefix"),
+    KnownCookie("AWSELB", "AWS", "Load balancing", "Classic Load Balancer stickiness"),
+    KnownCookie("ARRAffinity", "Microsoft Azure", "Load balancing", "App Service instance affinity"),
+    KnownCookie("ARRAffinitySameSite", "Microsoft Azure", "Load balancing", "App Service affinity (cross-site)"),
+    KnownCookie("GCLB", "Google Cloud", "Load balancing", "Load balancer session affinity"),
+    KnownCookie("BIGipServer", "F5 BIG-IP", "Load balancing", "Pool member persistence", "prefix"),
+    KnownCookie("TS01", "F5 BIG-IP ASM", "Security", "WAF integrity cookie", "prefix"),
+    KnownCookie("SERVERID", "HAProxy", "Load balancing", "Backend server persistence"),
+    KnownCookie("ROUTEID", "Apache mod_proxy", "Load balancing", "Balancer route"),
+    KnownCookie("__vercel_live_token", "Vercel", "Functional", "Preview comments"),
+    KnownCookie("_vercel_jwt", "Vercel", "Session", "Deployment protection"),
+    KnownCookie("nf_jwt", "Netlify", "Session", "Netlify Identity"),
+    # --- Frameworks / platforms ----------------------------------------------
+    KnownCookie("PHPSESSID", "PHP", "Session", "Default PHP session ID"),
+    KnownCookie("JSESSIONID", "Java (Servlet)", "Session", "Java EE / Tomcat session ID"),
+    KnownCookie("ASP.NET_SessionId", "ASP.NET", "Session", "ASP.NET session ID"),
+    KnownCookie(".ASPXAUTH", "ASP.NET", "Session", "Forms authentication ticket"),
+    KnownCookie(".AspNetCore.Session", "ASP.NET Core", "Session", "Session state"),
+    KnownCookie(".AspNetCore.Identity.Application", "ASP.NET Core", "Session", "Identity login"),
+    KnownCookie(".AspNetCore.Antiforgery.", "ASP.NET Core", "CSRF", "Anti-forgery token", "prefix"),
+    KnownCookie(".AspNetCore.", "ASP.NET Core", "Functional", "Framework cookie", "prefix"),
+    KnownCookie("connect.sid", "Express (Node.js)", "Session", "express-session ID"),
+    KnownCookie("sessionid", "Django", "Session", "Django session ID"),
+    KnownCookie("csrftoken", "Django", "CSRF", "CSRF token"),
+    KnownCookie("laravel_session", "Laravel", "Session", "Laravel session"),
+    KnownCookie("XSRF-TOKEN", "Laravel / Angular", "CSRF", "CSRF token read by JavaScript"),
+    KnownCookie("_session_id", "Ruby on Rails", "Session", "Rails session"),
+    KnownCookie("rack.session", "Ruby (Rack)", "Session", "Rack session"),
+    KnownCookie("ci_session", "CodeIgniter", "Session", "CodeIgniter session"),
+    KnownCookie("CAKEPHP", "CakePHP", "Session", "CakePHP session"),
+    KnownCookie("frontend", "Magento", "Session", "Magento storefront session"),
+    KnownCookie("wordpress_logged_in_", "WordPress", "Session", "Logged-in user", "prefix"),
+    KnownCookie("wordpress_sec_", "WordPress", "Session", "Admin auth", "prefix"),
+    KnownCookie("wordpress_", "WordPress", "Session", "Auth cookie", "prefix"),
+    KnownCookie("wp-settings-", "WordPress", "Functional", "Admin UI preferences", "prefix"),
+    KnownCookie("wp_lang", "WordPress", "Functional", "Language preference"),
+    KnownCookie("next-auth.session-token", "NextAuth.js", "Session", "Login session"),
+    KnownCookie("next-auth.csrf-token", "NextAuth.js", "CSRF", "CSRF token"),
+    KnownCookie("next-auth.callback-url", "NextAuth.js", "Functional", "Post-login redirect"),
+    KnownCookie("_shopify_y", "Shopify", "Analytics", "Visitor tracking"),
+    KnownCookie("_shopify_s", "Shopify", "Analytics", "Session tracking"),
+    KnownCookie("_secure_session_id", "Shopify", "Session", "Checkout session"),
+    KnownCookie("_shopify_essential", "Shopify", "Session", "Essential store session"),
+    KnownCookie("SS_MID", "Squarespace", "Analytics", "Visitor ID"),
+    KnownCookie("crumb", "Squarespace", "CSRF", "CSRF token"),
+    KnownCookie("_wixCIDX", "Wix", "Analytics", "Visitor ID"),
+    KnownCookie("svSession", "Wix", "Session", "Visitor session"),
+    # --- Analytics / marketing ------------------------------------------------
+    KnownCookie("_ga", "Google Analytics", "Analytics", "Client ID"),
+    KnownCookie("_ga_", "Google Analytics 4", "Analytics", "Session state", "prefix"),
+    KnownCookie("_gid", "Google Analytics", "Analytics", "24-hour visitor ID"),
+    KnownCookie("_gat", "Google Analytics", "Analytics", "Request throttling", "prefix"),
+    KnownCookie("_gcl_", "Google Ads", "Marketing", "Conversion linker", "prefix"),
+    KnownCookie("NID", "Google", "Marketing", "Preferences / ad personalisation"),
+    KnownCookie("_fbp", "Meta (Facebook)", "Marketing", "Pixel browser ID"),
+    KnownCookie("_fbc", "Meta (Facebook)", "Marketing", "Ad click ID"),
+    KnownCookie("_clck", "Microsoft Clarity", "Analytics", "User ID"),
+    KnownCookie("_clsk", "Microsoft Clarity", "Analytics", "Session"),
+    KnownCookie("MUID", "Microsoft", "Marketing", "Cross-site user ID"),
+    KnownCookie("_uetsid", "Microsoft Ads", "Marketing", "UET session"),
+    KnownCookie("_uetvid", "Microsoft Ads", "Marketing", "UET visitor"),
+    KnownCookie("_hj", "Hotjar", "Analytics", "Session recording", "prefix"),
+    KnownCookie("__hstc", "HubSpot", "Marketing", "Visitor tracking"),
+    KnownCookie("hubspotutk", "HubSpot", "Marketing", "Visitor identity"),
+    KnownCookie("__hssc", "HubSpot", "Marketing", "Session tracking"),
+    KnownCookie("__hssrc", "HubSpot", "Marketing", "Session restart detection"),
+    KnownCookie("__cf_", "Cloudflare", "Security", "Cloudflare cookie", "prefix"),
+    KnownCookie("_pk_", "Matomo", "Analytics", "Visitor / session", "prefix"),
+    KnownCookie("AMCV_", "Adobe Experience Cloud", "Analytics", "Visitor ID", "prefix"),
+    KnownCookie("kndctr_", "Adobe Experience Platform", "Analytics", "Web SDK visitor identity", "prefix"),
+    KnownCookie("s_cc", "Adobe Analytics", "Analytics", "Cookie support check"),
+    KnownCookie("ajs_", "Segment", "Analytics", "User / anonymous ID", "prefix"),
+    KnownCookie("intercom-", "Intercom", "Functional", "Chat widget session", "prefix"),
+    KnownCookie("__stripe_mid", "Stripe", "Security", "Fraud prevention device ID"),
+    KnownCookie("__stripe_sid", "Stripe", "Security", "Fraud prevention session"),
+    KnownCookie("_dd_s", "Datadog RUM", "Analytics", "Real-user monitoring session"),
+    # --- Consent managers -----------------------------------------------------
+    KnownCookie("OptanonConsent", "OneTrust", "Consent", "Cookie consent choices"),
+    KnownCookie("OptanonAlertBoxClosed", "OneTrust", "Consent", "Banner dismissed"),
+    KnownCookie("CookieConsent", "Cookiebot", "Consent", "Cookie consent choices"),
+    KnownCookie("cookieyes-consent", "CookieYes", "Consent", "Cookie consent choices"),
+]
+
+# Categories where the cookie is meant to be read by JavaScript, so a
+# missing HttpOnly is expected rather than a bug
+JS_READABLE_CATEGORIES: set[str] = {"Analytics", "Marketing", "Consent", "CSRF"}
+SENSITIVE_CATEGORIES: set[str] = {"Session"}
+
+
+@dataclass(frozen = True, slots = True)
+class Cookie:
+    """
+    One parsed Set-Cookie header
+
+    `attributes` keys are lowercased (`secure`, `httponly`, `samesite`,
+    `domain`, ...). Flag attributes like Secure map to an empty string
+    """
+    name: str
+    value: str
+    attributes: dict[str, str]
+    raw: str
+    set_by_url: str
+
+    @property
+    def secure(self) -> bool:
+        return "secure" in self.attributes
+
+    @property
+    def httponly(self) -> bool:
+        return "httponly" in self.attributes
+
+    @property
+    def samesite(self) -> str | None:
+        value = self.attributes.get("samesite")
+        return value.capitalize() if value else None
+
+    @property
+    def over_https(self) -> bool:
+        return self.set_by_url.startswith("https://")
+
+    def lifetime_days(self) -> float | None:
+        """
+        Days until expiry. None = session cookie. Max-Age wins over
+        Expires when both are present (RFC 6265 §5.3)
+        """
+        if "max-age" in self.attributes:
+            try:
+                return int(self.attributes["max-age"]) / 86400
+            except ValueError:
+                return None
+        if "expires" in self.attributes:
+            try:
+                expires = parsedate_to_datetime(self.attributes["expires"])
+            except (TypeError, ValueError):
+                return None
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo = timezone.utc)
+            return (expires - datetime.now(timezone.utc)).total_seconds() / 86400
+        return None
+
+
+@dataclass(frozen = True, slots = True)
+class CookieIssue:
+    level: IssueLevel
+    title: str
+    detail: str
+    fix: str = ""
+
+
+@dataclass(frozen = True, slots = True)
+class CookieFinding:
+    cookie: Cookie
+    identity: KnownCookie | None
+    sensitive: bool
+    issues: list[CookieIssue]
+
+    @property
+    def worst(self) -> IssueLevel:
+        if not self.issues:
+            return "info"
+        return min(self.issues, key = lambda i: ISSUE_ORDER[i.level]).level
+
+
+@dataclass(frozen = True, slots = True)
+class CookieReport:
+    findings: list[CookieFinding]
+    final_url: str
+
+    def count(self, level: IssueLevel) -> int:
+        return sum(
+            1 for f in self.findings for i in f.issues if i.level == level
+        )
+
+    @property
+    def vendors(self) -> list[str]:
+        """
+        Distinct technologies the cookies reveal, in first-seen order
+        """
+        seen: dict[str, None] = {}
+        for finding in self.findings:
+            if finding.identity:
+                seen[finding.identity.vendor] = None
+        return list(seen)
+
+
+def parse_set_cookie(raw: str, set_by_url: str) -> Cookie:
+    """
+    Parse one Set-Cookie header value
+
+    We parse by hand instead of using `http.cookies.SimpleCookie`,
+    which silently drops cookies it considers malformed — exactly the
+    ones a security scanner wants to see
+    """
+    first, *rest = raw.split(";")
+    name, _, value = first.partition("=")
+    attributes: dict[str, str] = {}
+    for part in rest:
+        key, _, attr_value = part.strip().partition("=")
+        key = key.strip().lower()
+        if key:
+            attributes[key] = attr_value.strip()
+    return Cookie(
+        name = name.strip(),
+        value = value.strip(),
+        attributes = attributes,
+        raw = raw,
+        set_by_url = set_by_url,
+    )
+
+
+def collect_cookies(response: httpx.Response) -> list[Cookie]:
+    """
+    Gather every Set-Cookie from the final response AND each redirect
+    hop before it. Identical headers are only reported once
+    """
+    cookies: list[Cookie] = []
+    seen: set[str] = set()
+    for hop in [*response.history, response]:
+        for raw in hop.headers.get_list("set-cookie"):
+            if raw in seen:
+                continue
+            seen.add(raw)
+            cookies.append(parse_set_cookie(raw, str(hop.url)))
+    return cookies
+
+
+def identify_cookie(name: str) -> KnownCookie | None:
+    """
+    Look a cookie name up in KNOWN_COOKIES — exact match first, then
+    the longest matching prefix. `__Host-`/`__Secure-` are stripped
+    first so `__Host-next-auth.csrf-token` still matches NextAuth
+    """
+    bare = re.sub(r"^__(Host|Secure)-", "", name, flags = re.IGNORECASE)
+    lowered = bare.lower()
+    for known in KNOWN_COOKIES:
+        if known.match == "exact" and known.name.lower() == lowered:
+            return known
+    prefixes = [
+        k for k in KNOWN_COOKIES
+        if k.match == "prefix" and lowered.startswith(k.name.lower())
+    ]
+    return max(prefixes, key = lambda k: len(k.name), default = None)
+
+
+def _b64url_json(segment: str) -> dict | None:
+    """
+    Decode one base64url JWT segment into a dict, or None if it is not
+    valid JSON
+    """
+    try:
+        padded = segment + "=" * (-len(segment) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded))
+    except (ValueError, binascii.Error):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _value_issues(cookie: Cookie) -> list[CookieIssue]:
+    """
+    Look inside the cookie VALUE for things that leak information
+    """
+    issues: list[CookieIssue] = []
+
+    # F5 BIG-IP encodes the backend server's internal IP and port in
+    # the persistence cookie: <ip as little-endian int>.<port byte-swapped>.0000
+    bigip = re.match(BIGIP_PATTERN, cookie.value)
+    if cookie.name.lower().startswith("bigipserver") and bigip:
+        n, p = int(bigip.group(1)), int(bigip.group(2))
+        ip = ".".join(str((n >> shift) & 0xFF) for shift in (0, 8, 16, 24))
+        port = ((p & 0xFF) << 8) | (p >> 8)
+        issues.append(CookieIssue(
+            "medium",
+            "Leaks internal server address",
+            f"BIG-IP persistence cookie decodes to {ip}:{port}",
+            "Enable cookie encryption in the BIG-IP persistence profile",
+        ))
+
+    if re.match(JWT_PATTERN, cookie.value):
+        header = _b64url_json(cookie.value.split(".")[0]) or {}
+        payload = _b64url_json(cookie.value.split(".")[1]) or {}
+        alg = str(header.get("alg", "?"))
+        claims = ", ".join(list(payload)[:8]) or "none"
+        if alg.lower() == "none":
+            issues.append(CookieIssue(
+                "high",
+                "Unsigned JWT (alg=none)",
+                "Anyone can forge this token by editing the payload",
+                "Sign tokens (e.g. HS256/RS256) and reject alg=none server-side",
+            ))
+        else:
+            issues.append(CookieIssue(
+                "info",
+                "Value is a JWT",
+                f"alg={alg}; claims: {claims}. The payload is only "
+                "base64, not encrypted — anyone holding it can read it",
+            ))
+
+    if len(cookie.raw) > 4096:
+        issues.append(CookieIssue(
+            "low",
+            "Oversized cookie",
+            f"{len(cookie.raw)} bytes — browsers may drop cookies over 4096",
+        ))
+    return issues
+
+
+def evaluate_cookie(cookie: Cookie) -> CookieFinding:
+    """
+    Run every attribute check against one cookie
+    """
+    identity = identify_cookie(cookie.name)
+    category = identity.category if identity else None
+    is_csrf = category == "CSRF" or (
+        identity is None and re.search(CSRF_NAME_PATTERN, cookie.name, re.I)
+    )
+    sensitive = category in SENSITIVE_CATEGORIES or (
+        identity is None
+        and not is_csrf
+        and bool(re.search(SENSITIVE_NAME_PATTERN, cookie.name, re.I))
+    )
+    issues: list[CookieIssue] = []
+    lifetime = cookie.lifetime_days()
+
+    # A Set-Cookie that expires immediately is the server DELETING a
+    # cookie — flag checks are meaningless for it
+    if lifetime is not None and lifetime <= 0:
+        return CookieFinding(cookie, identity, sensitive, [
+            CookieIssue("info", "Deletion cookie", "Expires immediately — the server is clearing it"),
+        ])
+
+    name_lower = cookie.name.lower()
+
+    # --- Secure ----------------------------------------------------------
+    if not cookie.over_https:
+        issues.append(CookieIssue(
+            "high" if sensitive else "medium",
+            "Set over plain HTTP",
+            "The cookie crossed the network unencrypted and can be sniffed",
+            "Serve the site over HTTPS only and redirect HTTP before setting cookies",
+        ))
+    elif not cookie.secure:
+        issues.append(CookieIssue(
+            "high" if sensitive else "medium",
+            "Missing Secure",
+            "The browser will also send it over plain HTTP, where it can be intercepted",
+            "Add the Secure attribute",
+        ))
+
+    # --- HttpOnly --------------------------------------------------------
+    if not cookie.httponly:
+        if is_csrf or category in JS_READABLE_CATEGORIES:
+            issues.append(CookieIssue(
+                "info",
+                "Readable by JavaScript",
+                "Expected for this kind of cookie — scripts need to read it",
+            ))
+        else:
+            issues.append(CookieIssue(
+                "high" if sensitive else "low",
+                "Missing HttpOnly",
+                "Any script on the page (including injected XSS) can read it",
+                "Add HttpOnly unless client-side JavaScript truly needs the value",
+            ))
+
+    # --- SameSite --------------------------------------------------------
+    samesite = cookie.samesite
+    if samesite is None:
+        issues.append(CookieIssue(
+            "medium" if sensitive else "low",
+            "Missing SameSite",
+            "Browsers disagree on the default (Chrome: Lax, others may send it "
+            "cross-site), so CSRF protection is inconsistent",
+            "Set SameSite=Lax (or Strict for session cookies)",
+        ))
+    elif samesite not in ("Lax", "Strict", "None"):
+        issues.append(CookieIssue(
+            "medium",
+            f"Invalid SameSite={cookie.attributes['samesite']}",
+            "Browsers ignore unknown values and fall back to their default",
+            "Use Lax, Strict, or None",
+        ))
+    elif samesite == "None" and not cookie.secure:
+        issues.append(CookieIssue(
+            "high",
+            "SameSite=None without Secure",
+            "Modern browsers reject this cookie outright",
+            "Add Secure, or switch to SameSite=Lax",
+        ))
+    elif samesite == "None":
+        issues.append(CookieIssue(
+            "medium" if sensitive else "info",
+            "SameSite=None",
+            "Sent on every cross-site request — needed for embeds/third-party "
+            "use, but exposes the cookie to CSRF",
+            "Use Lax/Strict unless cross-site delivery is required",
+        ))
+
+    # --- Name prefixes ---------------------------------------------------
+    if name_lower.startswith("__secure-") and not cookie.secure:
+        issues.append(CookieIssue(
+            "high", "__Secure- prefix without Secure",
+            "Browsers reject this cookie", "Add Secure",
+        ))
+    if name_lower.startswith("__host-"):
+        problems = []
+        if not cookie.secure:
+            problems.append("Secure missing")
+        if cookie.attributes.get("path") != "/":
+            problems.append("Path is not /")
+        if "domain" in cookie.attributes:
+            problems.append("Domain is set")
+        if problems:
+            issues.append(CookieIssue(
+                "high", "Invalid __Host- cookie",
+                f"Browsers reject it: {', '.join(problems)}",
+                "Use Secure; Path=/ and no Domain attribute",
+            ))
+    elif sensitive and not name_lower.startswith("__secure-"):
+        issues.append(CookieIssue(
+            "info",
+            "No __Host- prefix",
+            "The prefix makes the browser enforce Secure, Path=/ and no "
+            "Domain, so subdomains cannot overwrite the cookie",
+            f"Consider renaming to __Host-{cookie.name}",
+        ))
+
+    # --- Domain scope ----------------------------------------------------
+    if "domain" in cookie.attributes:
+        domain = cookie.attributes["domain"].lstrip(".")
+        issues.append(CookieIssue(
+            "low" if sensitive else "info",
+            "Shared with subdomains",
+            f"Domain={domain} sends it to every *.{domain} host — a "
+            "compromised or taken-over subdomain can read or overwrite it",
+            "Omit Domain to lock the cookie to this exact host"
+            if sensitive else "",
+        ))
+
+    # --- Lifetime --------------------------------------------------------
+    if lifetime is not None:
+        if lifetime > MAX_COOKIE_DAYS:
+            issues.append(CookieIssue(
+                "info",
+                f"Expires in {lifetime / 365:.0f}+ years",
+                f"Browsers cap cookie lifetime at {MAX_COOKIE_DAYS} days",
+            ))
+        if sensitive and lifetime > 30:
+            issues.append(CookieIssue(
+                "low",
+                "Long-lived session",
+                f"Stays valid for {lifetime:.0f} days — a stolen copy keeps "
+                "working that long",
+                "Shorten the lifetime or rotate the token server-side",
+            ))
+
+    issues.extend(_value_issues(cookie))
+    issues.sort(key = lambda i: ISSUE_ORDER[i.level])
+    return CookieFinding(cookie, identity, sensitive, issues)
+
+
+def build_cookie_report(response: httpx.Response) -> CookieReport:
+    return CookieReport(
+        findings = [evaluate_cookie(c) for c in collect_cookies(response)],
+        final_url = str(response.url),
     )
 
 
@@ -591,27 +1178,44 @@ def _score_bar(score: int, color: str, width: int = 30) -> Text:
     return bar
 
 
-def _render_report(report: ScanReport, console: Console) -> None:
+def _render_target(
+    url: str,
+    response: httpx.Response,
+    checks: list[str],
+    console: Console,
+) -> None:
     """
-    Print the scan report: target info, findings table, grade panel,
-    and a list of recommended fixes
+    Print what we asked for, where we ended up, and which checks ran
     """
-    # Target summary — what we asked for vs. where we ended up
-    status_color = "#00e676" if report.status_code < 400 else "#ff1744"
+    final_url = str(response.url)
+    status_color = "#00e676" if response.status_code < 400 else "#ff1744"
     console.print(
-        f"[{ACCENT}]◆[/] [bold]Target[/]   [cyan underline]{report.url}[/]",
+        f"[{ACCENT}]◆[/] [bold]Target[/]   [cyan underline]{escape(url)}[/]",
         highlight = False,
     )
-    if report.final_url.rstrip("/") != report.url.rstrip("/"):
+    if final_url.rstrip("/") != url.rstrip("/"):
+        hops = len(response.history)
         console.print(
-            f"[{ACCENT}]◆[/] [bold]Final[/]    [cyan]{report.final_url}[/]",
+            f"[{ACCENT}]◆[/] [bold]Final[/]    [cyan]{escape(final_url)}[/] "
+            f"[grey50]({hops} redirect{'s' if hops != 1 else ''})[/]",
             highlight = False,
         )
     console.print(
         f"[{ACCENT}]◆[/] [bold]Status[/]   "
-        f"[{status_color}]HTTP {report.status_code}[/]\n",
+        f"[{status_color}]HTTP {response.status_code}[/]",
         highlight = False,
     )
+    console.print(
+        f"[{ACCENT}]◆[/] [bold]Checks[/]   [grey62]{', '.join(checks)}[/]\n",
+        highlight = False,
+    )
+
+
+def _render_report(report: ScanReport, console: Console) -> None:
+    """
+    Print the header findings table, grade panel, and a list of
+    recommended fixes
+    """
 
     # The findings table — one row per rule
     table = Table(
@@ -709,6 +1313,173 @@ def _render_report(report: ScanReport, console: Console) -> None:
         console.print("[bold #00e676]✔ All checks passed — nice work.[/]")
 
 
+ISSUE_STYLES: dict[IssueLevel,
+                   str] = {
+                       "high": "bold #ff5370",
+                       "medium": "#ffcb6b",
+                       "low": "#82aaff",
+                       "info": "grey50",
+                   }
+
+ISSUE_ICONS: dict[IssueLevel,
+                  str] = {
+                      "high": "✖",
+                      "medium": "▲",
+                      "low": "●",
+                      "info": "·",
+                  }
+
+
+def _flag(enabled: bool) -> str:
+    return "[#00e676]✔[/]" if enabled else "[#ff1744]✖[/]"
+
+
+def _samesite_cell(value: str | None) -> str:
+    if value is None:
+        return "[grey50]unset[/]"
+    color = {"Strict": "#00e676", "Lax": "#76ff03", "None": "#ffb300"}.get(
+        value, "#ff1744"
+    )
+    return f"[{color}]{escape(value)}[/]"
+
+
+def _lifetime_cell(cookie: Cookie) -> str:
+    days = cookie.lifetime_days()
+    if days is None:
+        return "[grey62]session[/]"
+    if days <= 0:
+        return "[grey50]deleted[/]"
+    if days < 1 / 24:
+        return f"{days * 1440:.0f}m"
+    if days < 1:
+        return f"{days * 24:.0f}h"
+    if days < 365:
+        return f"{days:.0f}d"
+    return f"{days / 365:.1f}y"
+
+
+def _render_cookie_report(report: CookieReport, console: Console) -> None:
+    """
+    Print the cookie inventory table, then per-cookie findings
+    """
+    width = min(console.width, REPORT_WIDTH)
+    console.print()
+
+    if not report.findings:
+        console.print(
+            Panel(
+                "[grey62]No Set-Cookie headers in the response or its "
+                "redirects.\nCookies created later by JavaScript are not "
+                "visible to this check.[/]",
+                title = "[bold]Cookies[/]",
+                title_align = "left",
+                border_style = "grey42",
+                box = box.ROUNDED,
+                width = width,
+            )
+        )
+        return
+
+    table = Table(
+        box = box.ROUNDED,
+        border_style = "grey42",
+        header_style = f"bold {ACCENT}",
+        title = f"[bold]Cookies ({len(report.findings)})[/]",
+        title_justify = "left",
+        width = width,
+    )
+    table.add_column("", no_wrap = True, justify = "center")
+    table.add_column("Name", style = "bold white", overflow = "fold", min_width = 14, ratio = 3)
+    table.add_column("Source", overflow = "fold", min_width = 10, ratio = 2)
+    table.add_column("Secure", justify = "center", no_wrap = True)
+    table.add_column("HttpOnly", justify = "center", no_wrap = True)
+    table.add_column("SameSite", no_wrap = True)
+    table.add_column("Expires", justify = "right", no_wrap = True)
+
+    for finding in report.findings:
+        cookie = finding.cookie
+        worst = finding.worst
+        if finding.identity:
+            ident = f"[#89ddff]{escape(finding.identity.vendor)}[/]"
+        else:
+            ident = "[#c792ea]Custom[/]"
+        if finding.sensitive:
+            ident += " [#ff5370]⚑[/]"
+        table.add_row(
+            f"[{ISSUE_STYLES[worst]}]{ISSUE_ICONS[worst]}[/]",
+            escape(cookie.name),
+            ident,
+            _flag(cookie.secure),
+            _flag(cookie.httponly),
+            _samesite_cell(cookie.samesite),
+            _lifetime_cell(cookie),
+        )
+    console.print(table)
+
+    # Summary line — severity counts and the stack the cookies reveal
+    summary = Text("  ")
+    for level in ("high", "medium", "low"):
+        summary.append(f"{ISSUE_ICONS[level]} {report.count(level)} {level}   ", style = ISSUE_STYLES[level])
+    if report.vendors:
+        summary.append("Detected: ", style = "grey62")
+        summary.append(", ".join(report.vendors), style = "#89ddff")
+    if any(f.sensitive for f in report.findings):
+        summary.append("   ⚑ = likely sensitive", style = "grey50")
+    console.print(summary)
+
+    # Per-cookie detail — what each cookie is, then everything we found.
+    # A two-column grid keeps wrapped text aligned under its own column
+    blocks: list = []
+    for finding in report.findings:
+        cookie = finding.cookie
+        heading = Text(cookie.name, style = "bold white")
+        if finding.identity:
+            heading.append(
+                f"  {finding.identity.vendor} · {finding.identity.category} · "
+                f"{finding.identity.purpose}",
+                style = "#89ddff",
+            )
+        else:
+            heading.append(
+                "  Not in the fingerprint table — likely set by the app itself",
+                style = "#c792ea",
+            )
+        if cookie.set_by_url != report.final_url:
+            heading.append(
+                f"\nset during redirect by {cookie.set_by_url}", style = "grey42"
+            )
+        blocks.append(heading)
+
+        grid = Table.grid(padding = (0, 1))
+        grid.add_column(no_wrap = True)
+        grid.add_column()
+        for issue in finding.issues:
+            style = ISSUE_STYLES[issue.level]
+            text = Text(issue.title, style = "bold" if issue.level != "info" else "grey62")
+            text.append(f" — {issue.detail}", style = "grey62")
+            if issue.fix:
+                text.append("\n→ ", style = ACCENT)
+                text.append(issue.fix, style = "#c3e88d")
+            grid.add_row(
+                Text(f"  {ISSUE_ICONS[issue.level]} {issue.level.upper():<6}", style = style),
+                text,
+            )
+        blocks.append(grid)
+        blocks.append(Text())
+
+    console.print(
+        Panel(
+            Group(*blocks[:-1]),
+            title = "[bold]Cookie Analysis[/]",
+            title_align = "left",
+            border_style = "grey42",
+            box = box.ROUNDED,
+            padding = (1, 2),
+            width = width,
+        )
+    )
+
+
 # =============================================================================
 # argparse plumbing — broken out so tests can call it directly
 # =============================================================================
@@ -717,17 +1488,51 @@ def _render_report(report: ScanReport, console: Console) -> None:
 def _build_argument_parser() -> argparse.ArgumentParser:
     """
     Construct the argparse parser used by main()
+
+    Check selectors can be combined (`-header -cookie`). With none of
+    them, only the header check runs — the original behaviour
     """
     parser = argparse.ArgumentParser(
         prog = "headhunter",
         description = (
-            "Scan a URL for HTTP security headers and grade the result A–F."
+            "Analyse a URL's HTTP response: grade its security headers "
+            "A–F and audit its cookies."
         ),
+        epilog = (
+            "examples:\n"
+            "  %(prog)s -A https://example.com\n"
+            "  %(prog)s -header https://example.com\n"
+            "  %(prog)s -cookie https://example.com"
+        ),
+        formatter_class = argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "url",
         help = "Full URL to scan (must include http:// or https://).",
     )
+
+    checks = parser.add_argument_group("checks")
+    checks.add_argument(
+        "-A",
+        "--all",
+        action = "store_true",
+        help = "Run every check.",
+    )
+    checks.add_argument(
+        "-header",
+        "--headers",
+        dest = "headers",
+        action = "store_true",
+        help = "Grade the security headers (default when no check is chosen).",
+    )
+    checks.add_argument(
+        "-cookie",
+        "--cookies",
+        dest = "cookies",
+        action = "store_true",
+        help = "Identify and audit every cookie the site sets.",
+    )
+
     parser.add_argument(
         "--timeout",
         type = float,
@@ -741,9 +1546,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
 # =============================================================================
 # main() — exit codes mean something
 # =============================================================================
-# 0 → grade A or B (green light for CI)
-# 1 → grade C or D (warn but do not fail by default)
-# 2 → grade F or network error (fail loudly)
+# The exit code is the WORST result across the checks that ran:
+# 0 → headers A/B and no medium+ cookie issues (green light for CI)
+# 1 → headers C/D or a medium cookie issue (warn)
+# 2 → headers F, a high cookie issue, or a network error (fail loudly)
 
 
 def main() -> int:
@@ -752,6 +1558,16 @@ def main() -> int:
     """
     parser = _build_argument_parser()
     args = parser.parse_args()
+
+    run_headers = args.all or args.headers or not args.cookies
+    run_cookies = args.all or args.cookies
+    checks = [
+        name for name, enabled in (
+            ("security headers", run_headers),
+            ("cookies", run_cookies),
+        ) if enabled
+    ]
+
     console = Console()
     _render_banner(console)
 
@@ -761,24 +1577,37 @@ def main() -> int:
     # useful detail (DNS failure, connection refused, etc.)
     try:
         with console.status(
-            f"[{ACCENT}]Hunting headers on[/] [cyan]{args.url}[/]",
+            f"[{ACCENT}]Hunting headers on[/] [cyan]{escape(args.url)}[/]",
             spinner = "dots",
         ):
-            report = scan(args.url, timeout = args.timeout)
+            response = fetch(args.url, timeout = args.timeout)
     except httpx.RequestError as exc:
         console.print(
             f"[bold #ff1744]✖ Request failed:[/] "
-            f"[grey62]{type(exc).__name__}: {exc}[/]"
+            f"[grey62]{escape(f'{type(exc).__name__}: {exc}')}[/]"
         )
         return 2
 
-    _render_report(report, console)
+    _render_target(args.url, response, checks, console)
+    exit_code = 0
 
-    if report.grade in ("A", "B"):
-        return 0
-    if report.grade in ("C", "D"):
-        return 1
-    return 2
+    if run_headers:
+        report = build_header_report(args.url, response)
+        _render_report(report, console)
+        if report.grade in ("C", "D"):
+            exit_code = max(exit_code, 1)
+        elif report.grade == "F":
+            exit_code = 2
+
+    if run_cookies:
+        cookie_report = build_cookie_report(response)
+        _render_cookie_report(cookie_report, console)
+        if cookie_report.count("high"):
+            exit_code = 2
+        elif cookie_report.count("medium"):
+            exit_code = max(exit_code, 1)
+
+    return exit_code
 
 
 # Standard "if invoked directly as a script" guard — lets the file be
