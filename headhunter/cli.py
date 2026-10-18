@@ -71,6 +71,33 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         help = "Auto-decode base64/JWT/hex/url-encoded header and cookie values.",
     )
 
+    mass = parser.add_argument_group("mass scanning")
+    mass.add_argument(
+        "-mass", "--mass", dest = "mass", action = "store_true",
+        help = (
+            "Treat the target as a batch: a file of hosts (one per line), a "
+            "CIDR range, or a comma/space list of host[:port]. Scans "
+            "concurrently and prints one summary row per host. AUTHORISED "
+            "HOSTS ONLY."
+        ),
+    )
+    mass.add_argument(
+        "--concurrency", type = int, default = 10, metavar = "N",
+        help = "Max hosts scanned at once in mass mode (default: 10).",
+    )
+    mass.add_argument(
+        "--rate", type = float, default = 0.0, metavar = "RPS",
+        help = "Cap request starts to RPS requests/second (0 = unlimited).",
+    )
+    mass.add_argument(
+        "--port", type = int, default = 443, metavar = "PORT",
+        help = "Default port for bare hosts/CIDR in mass mode (default: 443).",
+    )
+    mass.add_argument(
+        "--scheme", choices = ("https", "http"), default = "https",
+        help = "Default scheme when the port doesn't imply one (default: https).",
+    )
+
     request = parser.add_argument_group("request")
     request.add_argument(
         "--timeout", type = float, default = 10.0,
@@ -125,6 +152,74 @@ def _parse_request_headers(raw: list[str]) -> dict[str, str]:
     return headers
 
 
+def _run_mass(args, console: Console) -> int:
+    """Resolve the target spec, scan every host, and report the batch."""
+    from . import mass
+    from .render import render_mass
+
+    try:
+        urls = mass.parse_targets(
+            args.url, default_port = args.port, default_scheme = args.scheme,
+        )
+    except (ValueError, OSError) as exc:
+        console.print(f"[bold #ff1744]✖ Bad target spec:[/] [grey62]{exc}[/]")
+        return 2
+    if not urls:
+        console.print("[bold #ff1744]✖ No targets found in the spec.[/]")
+        return 2
+
+    quiet = args.summary or (args.output is not None)
+    user_agent = _resolve_user_agent(args.user_agent)
+
+    if quiet:
+        report = mass.scan_many(
+            urls, concurrency = args.concurrency, per_host_timeout = args.timeout,
+            rate = args.rate, user_agent = user_agent,
+        )
+    else:
+        # Live progress bar that ticks as each host lands
+        from rich.progress import (
+            BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn,
+        )
+        with Progress(
+            SpinnerColumn(style = ACCENT),
+            TextColumn("[grey62]Scanning[/]"),
+            BarColumn(complete_style = ACCENT, finished_style = "#00e676"),
+            MofNCompleteColumn(),
+            console = console, transient = True,
+        ) as progress:
+            task = progress.add_task("scan", total = len(urls))
+            report = mass.scan_many(
+                urls, concurrency = args.concurrency, per_host_timeout = args.timeout,
+                rate = args.rate, user_agent = user_agent,
+                on_result = lambda _r: progress.advance(task),
+            )
+        render_mass(report, console)
+
+    # Machine-readable batch output
+    need_doc = args.summary or args.output is not None
+    if need_doc:
+        document = export.build_batch_document(report)
+        msg_console = Console(stderr = True) if args.summary else console
+        if args.summary:
+            print(export.to_json(document))
+        if args.output is not None:
+            fmt = args.format or _format_from_path(args.output)
+            try:
+                Path(args.output).write_text(
+                    export.render_batch_document(document, fmt), encoding = "utf-8"
+                )
+            except (OSError, ValueError) as exc:
+                msg_console.print(f"[bold #ff1744]✖ Export failed:[/] [grey62]{exc}[/]")
+                return 2
+            msg_console.print(
+                f"[#00e676]✔ Wrote {fmt.upper()} batch report[/] "
+                f"[grey50]{args.output}[/]"
+            )
+
+    return report.exit_code()
+
+
 def main() -> int:
     parser = _build_argument_parser()
     args = parser.parse_args()
@@ -149,6 +244,10 @@ def main() -> int:
             f"{size // 1024} KiB[/]\n[grey50]{cookiedb.DB_PATH}[/]"
         )
         return 0
+
+    # Mass mode: fan out across many hosts and print a summary table
+    if args.mass:
+        return _run_mass(args, console)
 
     run_headers = args.all or args.headers or not (args.cookies or args.cors or args.redirects)
     run_cookies = args.all or args.cookies

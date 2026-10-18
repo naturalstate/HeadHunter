@@ -125,6 +125,94 @@ def build_document(
     return doc
 
 
+def build_batch_document(report: Any) -> dict[str, Any]:
+    """Collapse a mass-scan MassReport into a JSON-serialisable dict."""
+    return {
+        "tool": "headhunter",
+        "version": __version__,
+        "generated": _iso_now(),
+        "mode": "mass",
+        "summary": {
+            "scanned": report.scanned,
+            "reachable": report.reachable,
+        },
+        "hosts": [
+            {
+                "url": r.url,
+                "final_url": r.final_url,
+                "status_code": r.status_code,
+                "grade": r.grade,
+                "score": r.score,
+                "issues": {"high": r.high, "medium": r.medium, "low": r.low},
+                "error": r.error or None,
+            }
+            for r in report.results
+        ],
+    }
+
+
+def batch_to_markdown(doc: dict[str, Any]) -> str:
+    out = [
+        f"# HEADHUNTER mass scan — {doc['summary']['reachable']}/"
+        f"{doc['summary']['scanned']} reachable",
+        "",
+        f"_Generated {doc['generated']} · headhunter v{doc['version']}_",
+        "",
+        "| Target | HTTP | Grade | Score | High | Med | Low | Error |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for h in doc["hosts"]:
+        i = h["issues"]
+        out.append(
+            f"| {h['url']} | {h['status_code'] or '—'} | {h['grade']} | "
+            f"{h['score']} | {i['high']} | {i['medium']} | {i['low']} | "
+            f"{h['error'] or ''} |"
+        )
+    out.append("")
+    return "\n".join(out)
+
+
+def batch_to_html(doc: dict[str, Any]) -> str:
+    e = html.escape
+    s = doc["summary"]
+    rows = []
+    for h in doc["hosts"]:
+        i = h["issues"]
+        bg = _GRADE_BG.get(h["grade"], "#888")
+        grade = (
+            f"<span class='grade' style='background:{bg}'>{h['grade']}</span>"
+            if not h["error"] else "—"
+        )
+        rows.append(
+            f"<tr><td><code>{e(h['url'])}</code></td><td>{h['status_code'] or '—'}</td>"
+            f"<td>{grade}</td><td>{h['score']}</td><td>{i['high']}</td>"
+            f"<td>{i['medium']}</td><td>{i['low']}</td>"
+            f"<td class='muted'>{e(h['error'] or '')}</td></tr>"
+        )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<title>HEADHUNTER mass scan</title><style>{_HTML_CSS}</style></head>"
+        f"<body><div class='wrap'><h1>HEADHUNTER mass scan</h1>"
+        f"<p class='muted'>{s['reachable']}/{s['scanned']} reachable · "
+        f"generated {e(doc['generated'])} · v{e(doc['version'])}</p>"
+        "<table><tr><th>Target</th><th>HTTP</th><th>Grade</th><th>Score</th>"
+        "<th>High</th><th>Med</th><th>Low</th><th>Error</th></tr>"
+        f"{''.join(rows)}</table></div></body></html>"
+    )
+
+
+def render_batch_document(doc: dict[str, Any], fmt: str) -> str:
+    """Write a batch document in the requested format (json/md/html)."""
+    writer = {
+        "json": to_json, "md": batch_to_markdown, "markdown": batch_to_markdown,
+        "html": batch_to_html,
+    }.get(fmt.lower())
+    if writer is None:
+        raise ValueError(f"unknown export format: {fmt}")
+    return writer(doc)
+
+
 def to_json(doc: dict[str, Any]) -> str:
     return json.dumps(doc, indent = 2, ensure_ascii = False)
 

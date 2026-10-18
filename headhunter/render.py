@@ -416,6 +416,47 @@ def render_redirects(report, console: Console) -> None:
         render_issues("Redirect Issues", report.issues, console)
 
 
+def render_mass(report, console: Console) -> None:
+    """One compact row per host: grade, score, and issue tallies."""
+    width = min(console.width, REPORT_WIDTH)
+    table = Table(
+        box = box.ROUNDED,
+        border_style = "grey42",
+        header_style = f"bold {ACCENT}",
+        title = f"[bold]Mass Scan — {report.reachable}/{report.scanned} reachable[/]",
+        title_justify = "left",
+        width = width,
+    )
+    table.add_column("Target", style = "cyan", overflow = "fold", ratio = 3)
+    table.add_column("HTTP", justify = "center", no_wrap = True)
+    table.add_column("Grade", justify = "center", no_wrap = True)
+    table.add_column("Score", justify = "right", no_wrap = True)
+    table.add_column("High", justify = "right", no_wrap = True)
+    table.add_column("Med", justify = "right", no_wrap = True)
+    table.add_column("Low", justify = "right", no_wrap = True)
+
+    for r in report.results:
+        host = r.url.split("://", 1)[-1]
+        if not r.ok:
+            table.add_row(
+                host, "[#ff1744]✖[/]", "[grey42]—[/]", "[grey42]—[/]",
+                "", "", f"[grey50]{escape(r.error)}[/]",
+            )
+            continue
+        sc = "#00e676" if (r.status_code or 0) < 400 else "#ff1744"
+        grade_color = GRADE_COLORS.get(r.grade, "grey62")
+        table.add_row(
+            host,
+            f"[{sc}]{r.status_code}[/]",
+            f"[bold {grade_color}]{r.grade}[/]",
+            f"[{grade_color}]{r.score}[/]",
+            f"[#ff5370]{r.high}[/]" if r.high else "[grey42]0[/]",
+            f"[#ffcb6b]{r.medium}[/]" if r.medium else "[grey42]0[/]",
+            f"[#82aaff]{r.low}[/]" if r.low else "[grey42]0[/]",
+        )
+    console.print(table)
+
+
 def render_decodings(decodings: "list", console: Console) -> None:
     """Show auto-decoded header/cookie values in a panel."""
     width = min(console.width, REPORT_WIDTH)

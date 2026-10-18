@@ -55,6 +55,31 @@ python3 http_security_headers_scanner.py [checks] [options] URL
 - **Redirects** — HTTPS→HTTP downgrades, cookies set on plain-HTTP hops,
   and http:// entry points that upgrade without HSTS.
 
+### Mass scanning
+
+Scan many hosts in one run and get a compact one-row-per-host summary
+(grade + high/medium/low issue counts). The target argument becomes a
+batch spec: a **file** of hosts (one per line, `#` comments allowed), a
+**CIDR** range, or an inline comma/space list of `host[:port]`.
+
+```bash
+python3 http_security_headers_scanner.py --mass targets.txt --concurrency 20 --rate 10
+python3 http_security_headers_scanner.py --mass 192.0.2.0/28 --port 8443 --scheme https
+python3 http_security_headers_scanner.py --mass "a.com, b.com:8443" --summary -o batch.json
+```
+
+| Flag | Meaning |
+|------|---------|
+| `-mass`, `--mass` | Treat the target as a batch (file / CIDR / list). |
+| `--concurrency N` | Max hosts scanned at once (default 10). |
+| `--rate RPS` | Cap request starts to RPS/second (0 = unlimited). |
+| `--port PORT` | Default port for bare hosts / CIDR (default 443). |
+| `--scheme {https,http}` | Default scheme when the port doesn't imply one. |
+
+`--summary` and `-o` produce a batch document (JSON / HTML / Markdown).
+A CIDR expanding past 1024 hosts is refused — narrow it on purpose.
+**Only ever point mass mode at hosts you are authorised to test.**
+
 ### Request options
 
 | Flag | Meaning |
@@ -119,6 +144,7 @@ headhunter/
     cors.py           CORS probing
     redirects.py      redirect-chain analysis
   decode.py       base64 / JWT / hex / url auto-decoding
+  mass.py         concurrent multi-host scanning (file / CIDR / list)
   render.py       all rich terminal output
   export.py       JSON / HTML / Markdown writers
   policy.py       policy-file testing
