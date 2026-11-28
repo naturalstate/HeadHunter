@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/CarterPerez-dev/Cybersecurity-Projects"
+Homepage = "https://github.com/naturalstate/HeadHunter"
 
 # Installing the package puts a `headhunter` command on PATH that calls
 # headhunter.cli:main — the same entry point as the script shim.

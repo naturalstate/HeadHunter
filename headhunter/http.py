@@ -9,8 +9,8 @@ import httpx
 # A polite, identifiable User-Agent. Some servers block requests with
 # the default httpx UA or no UA at all
 DEFAULT_USER_AGENT: str = (
-    "headhunter/0.2 "
-    "(+https://github.com/CarterPerez-dev/Cybersecurity-Projects)"
+    "headhunter/0.3 "
+    "(+https://github.com/naturalstate/HeadHunter)"
 )
 
 # Ready-made User-Agent strings selectable with --user-agent <name>.
