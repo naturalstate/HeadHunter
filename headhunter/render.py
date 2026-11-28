@@ -416,6 +416,66 @@ def render_redirects(report, console: Console) -> None:
         render_issues("Redirect Issues", report.issues, console)
 
 
+def render_wayback(report, console: Console) -> None:
+    """Show the historical grade timeline, header diffs, and recon leads."""
+    width = min(console.width, REPORT_WIDTH)
+    console.print()
+    if report.error:
+        console.print(Panel(
+            f"[grey62]{escape(report.error)}[/]",
+            title = "[bold]Wayback Machine[/]", title_align = "left",
+            border_style = "grey42", box = box.ROUNDED, width = width,
+        ))
+        return
+
+    # Timeline table — one row per graded snapshot
+    table = Table(
+        box = box.ROUNDED, border_style = "grey42",
+        header_style = f"bold {ACCENT}",
+        title = f"[bold]Wayback Timeline — {escape(report.host)} "
+                f"({len(report.snapshots)} snapshots)[/]",
+        title_justify = "left", width = width,
+    )
+    table.add_column("Date", no_wrap = True)
+    table.add_column("HTTP", justify = "center", no_wrap = True)
+    table.add_column("Grade", justify = "center", no_wrap = True)
+    table.add_column("Score", justify = "right", no_wrap = True)
+    table.add_column("Security headers present", overflow = "fold")
+    for s in report.snapshots:
+        if s.error:
+            table.add_row(s.when, "[grey42]—[/]", "[grey42]—[/]", "",
+                          f"[grey50]replay failed ({escape(s.error)})[/]")
+            continue
+        grade_color = GRADE_COLORS.get(s.grade, "grey62")
+        present = ", ".join(s.present) if s.present else "[grey42]none[/]"
+        table.add_row(
+            s.when, f"[grey62]{escape(str(s.status))}[/]",
+            f"[bold {grade_color}]{s.grade}[/]", f"[{grade_color}]{s.score}[/]",
+            escape(present) if s.present else present,
+        )
+    console.print(table)
+
+    if report.issues:
+        render_issues("Posture Over Time", report.issues, console)
+
+    # Archived endpoints worth a live re-scan
+    if report.endpoints:
+        body = Text()
+        for i, ep in enumerate(report.endpoints):
+            if i:
+                body.append("\n")
+            body.append(f"{ep.status:>3} ", style = "#ffcb6b")
+            body.append(f"{ep.first_seen}  ", style = "grey50")
+            body.append(escape(ep.url), style = "#89ddff")
+        console.print(Panel(
+            body,
+            title = f"[bold]Archived Endpoints ({len(report.endpoints)}) — "
+                    "re-scan live[/]",
+            title_align = "left", border_style = "grey42", box = box.ROUNDED,
+            padding = (1, 2), width = width,
+        ))
+
+
 def render_mass(report, console: Console) -> None:
     """One compact row per host: grade, score, and issue tallies."""
     width = min(console.width, REPORT_WIDTH)

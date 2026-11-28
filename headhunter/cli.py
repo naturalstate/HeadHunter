@@ -70,6 +70,10 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "-decode", "--decode", dest = "decode", action = "store_true",
         help = "Auto-decode base64/JWT/hex/url-encoded header and cookie values.",
     )
+    checks.add_argument(
+        "--wayback", dest = "wayback", action = "store_true",
+        help = "Query the Wayback Machine for historical snapshots and archived endpoints.",
+    )
 
     mass = parser.add_argument_group("mass scanning")
     mass.add_argument(
@@ -351,6 +355,20 @@ def main() -> int:
         if show:
             render_decodings(decodings, console)
 
+    # Wayback is opt-in only (not swept into -A): it queries a third-party
+    # service, archive.org, rather than the target itself
+    wayback_report = None
+    if args.wayback:
+        from urllib.parse import urlparse
+        from .checks.wayback import analyse_wayback
+        from .render import render_wayback
+        host = urlparse(str(response.url)).hostname or args.url
+        if show:
+            console.print(f"[{ACCENT}]Querying the Wayback Machine for[/] [cyan]{host}[/]…")
+        wayback_report = analyse_wayback(host, timeout = max(args.timeout, 15.0))
+        if show:
+            render_wayback(wayback_report, console)
+
     # Build the canonical document once; exports and policy derive from it
     need_doc = args.output is not None or args.summary or args.policy is not None
     document = None
@@ -360,6 +378,7 @@ def main() -> int:
             header_report = header_report, header_analysis = deep,
             cookie_report = cookie_report, cors_report = cors_report,
             redirect_report = redirect_report, decodings = decodings,
+            wayback_report = wayback_report,
         )
 
     # In --summary mode stdout must stay valid JSON, so every human

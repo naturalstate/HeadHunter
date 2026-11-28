@@ -32,6 +32,7 @@ def build_document(
     cors_report: Any = None,
     redirect_report: Any = None,
     decodings: list | None = None,
+    wayback_report: Any = None,
 ) -> dict[str, Any]:
     """Collect the reports that ran into one JSON-serialisable dict."""
     doc: dict[str, Any] = {
@@ -112,6 +113,26 @@ def build_document(
             "issues": [
                 {"level": i.level, "title": i.title, "detail": i.detail, "fix": i.fix}
                 for i in redirect_report.issues
+            ],
+        }
+
+    if wayback_report is not None:
+        doc["wayback"] = {
+            "host": wayback_report.host,
+            "error": wayback_report.error or None,
+            "snapshots": [
+                {"timestamp": s.timestamp, "when": s.when, "url": s.url,
+                 "status": s.status, "grade": s.grade, "score": s.score,
+                 "present": s.present, "error": s.error or None}
+                for s in wayback_report.snapshots
+            ],
+            "endpoints": [
+                {"url": e.url, "status": e.status, "first_seen": e.first_seen}
+                for e in wayback_report.endpoints
+            ],
+            "issues": [
+                {"level": i.level, "title": i.title, "detail": i.detail, "fix": i.fix}
+                for i in wayback_report.issues
             ],
         }
 
@@ -268,6 +289,26 @@ def to_markdown(doc: dict[str, Any]) -> str:
         for hop in r["hops"]:
             out.append(f"- `{hop['status']}` {hop['from']} → {hop['to']}")
         out += [""] + _md_issues(r["issues"]) + [""]
+    if doc.get("wayback"):
+        w = doc["wayback"]
+        out += [f"## Wayback — {w['host']}", ""]
+        if w["error"]:
+            out += [f"_{w['error']}_", ""]
+        else:
+            out += ["| Date | HTTP | Grade | Score | Headers present |",
+                    "|---|---|---|---|---|"]
+            for s in w["snapshots"]:
+                out.append(
+                    f"| {s['when']} | {s['status']} | {s['grade']} | {s['score']} | "
+                    f"{', '.join(s['present']) or '—'} |"
+                )
+            out.append("")
+            out += _md_issues(w["issues"])
+            if w["endpoints"]:
+                out += ["", "**Archived endpoints to re-scan:**"]
+                out += [f"- `{e['status']}` {e['url']} _(first seen {e['first_seen']})_"
+                        for e in w["endpoints"]]
+            out.append("")
     if doc.get("decoded"):
         out += ["## Decoded Values", ""]
         for d in doc["decoded"]:
@@ -362,6 +403,30 @@ def to_html(doc: dict[str, Any]) -> str:
             for hop in r["hops"]
         )
         body.append(f"<h2>Redirects ({r['count']})</h2>{hops}" + _html_issues(r["issues"]))
+    if doc.get("wayback"):
+        w = doc["wayback"]
+        body.append(f"<h2>Wayback — {e(w['host'])}</h2>")
+        if w["error"]:
+            body.append(f"<p class='muted'>{e(w['error'])}</p>")
+        else:
+            rows = "".join(
+                f"<tr><td>{e(s['when'])}</td><td>{s['status']}</td>"
+                f"<td>{s['grade']}</td><td>{s['score']}</td>"
+                f"<td class='muted'>{e(', '.join(s['present']) or '—')}</td></tr>"
+                for s in w["snapshots"]
+            )
+            body.append(
+                "<table><tr><th>Date</th><th>HTTP</th><th>Grade</th>"
+                f"<th>Score</th><th>Headers present</th></tr>{rows}</table>"
+                + _html_issues(w["issues"])
+            )
+            if w["endpoints"]:
+                eps = "".join(
+                    f"<div class='issue info'><code>{s['status']}</code> "
+                    f"{e(s['url'])} <span class='muted'>(first seen {e(s['first_seen'])})</span></div>"
+                    for s in w["endpoints"]
+                )
+                body.append(f"<h3>Archived endpoints to re-scan</h3>{eps}")
     if doc.get("decoded"):
         items = "".join(
             f"<div class='issue info'><b>{e(d['source'])}</b> [{d['kind']}]<br>"
