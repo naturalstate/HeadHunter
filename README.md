@@ -141,11 +141,39 @@ Run `deactivate` to leave the sandbox; `source .venv/bin/activate` again
 next time. On Windows the activate command is
 `.venv\Scripts\activate` instead.
 
-> The legacy entry point still works too:
-> `python3 http_security_headers_scanner.py -A https://example.com`
+> You can also run it straight from the source tree without the package
+> metadata: `python3 headhunter.py -A https://example.com`.
+
+### Skip the activation dance (recommended)
+
+Re-activating a venv every session gets old fast. The trick: install the
+package **into** the venv once, then point an alias at the command it
+creates. Inside a venv, `pip install .` is *not* blocked, and it writes a
+self-contained launcher at `.venv/bin/headhunter` whose shebang already
+points at the venv's Python — so it just works, no activation needed.
+
+```bash
+cd HeadHunter
+python3 -m venv .venv          # create the sandbox once
+.venv/bin/pip install .         # install headhunter *into* it
+```
+
+Then add an alias to your shell startup file — `~/.zshrc` on macOS
+(zsh is the default), or `~/.bashrc` on most Linux:
+
+```bash
+echo "alias headhunter='$PWD/.venv/bin/headhunter'" >> ~/.zshrc
+source ~/.zshrc                 # reload it now (new terminals pick it up automatically)
+```
+
+Now `headhunter -A https://example.com` works from any directory, in any
+terminal, forever — the alias always runs the venv's copy, so your system
+Python stays untouched. (`pipx install .` from Option A does essentially
+the same thing automatically; this is the manual equivalent if you'd
+rather not install pipx.)
 
 All examples below use the `headhunter` command; swap in
-`python3 -m headhunter` if you went with Option B.
+`python3 -m headhunter` (from an activated venv) if you prefer.
 
 ---
 
