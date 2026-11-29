@@ -3,6 +3,14 @@
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-4c566a?style=flat-square" alt="Platform: macOS | Linux">
+  <img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="License: MIT">
+  <img src="https://img.shields.io/badge/built%20with-httpx%20%2B%20rich-ec4899?style=flat-square" alt="Built with httpx + rich">
+  <img src="https://img.shields.io/badge/PRs-welcome-14b8a6?style=flat-square" alt="PRs welcome">
+</p>
+
+<p align="center">
   <b>An HTTP header &amp; cookie recon toolkit for the terminal.</b><br>
   Grade security headers A–F, audit cookies, probe CORS, trace redirects,
   decode encoded values, scan many hosts at once, check the Wayback
@@ -56,7 +64,47 @@ not a crawler or an exploitation framework.
 
 ## Install
 
-Requires **Python 3.10+**.
+### Prerequisites
+
+You need **Python 3.10+**. Check what you have:
+
+```bash
+python3 --version
+```
+
+<details>
+<summary><b>Installing Python, pip &amp; pipx</b> (macOS / Linux / Windows)</summary>
+
+**Python** — download from [python.org/downloads](https://www.python.org/downloads/),
+or use a package manager:
+
+```bash
+brew install python          # macOS (Homebrew — https://brew.sh)
+sudo apt install python3     # Debian / Ubuntu
+```
+
+**pip** ships *with* Python — there's nothing extra to install. Run it as
+`python3 -m pip` (or `pip3`). If it's somehow missing:
+
+```bash
+python3 -m ensurepip --upgrade
+```
+
+**pipx** (optional, for the clean command install in Option A) is a
+separate tool:
+
+```bash
+brew install pipx && pipx ensurepath     # macOS
+python3 -m pip install --user pipx && python3 -m pipx ensurepath   # anywhere
+```
+
+See the official guides: [pip](https://pip.pypa.io/en/stable/installation/) ·
+[pipx](https://pipx.pypa.io/stable/installation/) ·
+[venv](https://docs.python.org/3/library/venv.html).
+
+</details>
+
+Then grab the code:
 
 ```bash
 git clone https://github.com/naturalstate/HeadHunter.git
@@ -66,24 +114,32 @@ cd HeadHunter
 ### Option A — install as a command (recommended)
 
 ```bash
-pipx install .      # isolated, puts `headhunter` on your PATH
-# or
-pip install .       # into the current environment
+pipx install .
 ```
 
-Then run it from anywhere:
+pipx drops it in its own isolated environment and puts `headhunter` on
+your PATH, so you can run it from anywhere:
 
 ```bash
 headhunter -A https://example.com
 ```
 
-### Option B — run from the source tree (no install)
+### Option B — run from a virtual environment
+
+On modern macOS and most Linux distros, Python refuses a bare
+`pip install` system-wide (the *externally-managed-environment* error),
+so you work inside a **venv** — a throwaway sandbox for the dependencies:
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python3 -m venv .venv          # create it (once)
+source .venv/bin/activate       # activate it — your prompt gets a (.venv) prefix
+pip install -r requirements.txt # install httpx + rich into the sandbox
 python3 -m headhunter -A https://example.com
 ```
+
+Run `deactivate` to leave the sandbox; `source .venv/bin/activate` again
+next time. On Windows the activate command is
+`.venv\Scripts\activate` instead.
 
 > The legacy entry point still works too:
 > `python3 http_security_headers_scanner.py -A https://example.com`
